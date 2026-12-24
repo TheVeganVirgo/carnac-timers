@@ -77,7 +77,11 @@ payload = {
 req = urllib.request.Request(
     f"{WEBHOOK_URL}/messages/{MESSAGE_ID}",
     data=json.dumps(payload).encode("utf-8"),
-    headers={"Content-Type": "application/json"},
+    headers={
+        "Content-Type": "application/json",
+        # Discord requires a descriptive User-Agent and may block clients without one.
+        "User-Agent": "DiscordBot (https://github.com/theveganvirgo/carnac-timers, 1.0)",
+    },
     method="PATCH",
 )
 with urllib.request.urlopen(req, timeout=15) as resp:
