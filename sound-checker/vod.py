@@ -117,6 +117,10 @@ def pick_track(path, tracks, length):
     return best, f"track {best + 1} of {len(tracks)}, {share:.0%} voice in a sample"
 
 
+def faint_track(path, track, length):
+    return all(np.abs(listen(path, track, length * (k + 0.5) / 12, min(20, length / 12))).max(initial=0) < 0.03 for k in range(12))
+
+
 def has_voice(path, track, length):
     return any(voice_spans(listen(path, track, length * (k + 0.5) / 8, min(60, length / 8))) for k in range(8))
 
@@ -392,6 +396,7 @@ def review(path, args, get_model):
     about = {"file": path.name, "length": round(length, 2), "sound": used, "speakers_known": apart}
     good, check = write_captions(folder, "captions", words, about)
     hidden = sum("*" in w["word"] for w in words)
+    faint = not words and all(faint_track(path, track, length) for _, track, _ in plan)
     report = [f"Captions for {path.name} ({stamp(length)[:8]})", f"Sound used: {used}.",
               f"{len(words)} words. {len(good)} caption lines are ready, {len(check)} need a check and are left out.",
               f"Blocked words hidden: {hidden}." if hidden else "No blocked words heard.",
@@ -399,6 +404,9 @@ def review(path, args, get_model):
                if apart else "Speakers can't be told apart: everyone is in one sound track."), "", "NEEDS A CHECK"]
     report += [f"{stamp(l[0]['start'])[:8]}  " + " ".join(w["word"] + ("(?)" if w["sure"] < SURE else "") for w in l)
                for l in check] or ["Nothing."]
+    if faint:
+        report.insert(1, "ALMOST SILENT: this recording has no usable sound. Check the sound settings in OBS.")
+        print(f"{path.name}: almost silent, no usable sound.")
     save(folder / "report.txt", "\n".join(report) + "\n", "utf-8-sig")
     print(f"{path.name}: {'finished' if fresh else 'already done'}. {len(good)} lines ready, {len(check)} to check.")
 
