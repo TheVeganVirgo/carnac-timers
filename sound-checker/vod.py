@@ -1,11 +1,15 @@
 """Word-by-word captions for long recordings. Runs offline.
 
 python vod.py review recording.mp4 [more files]
-python vod.py clip recording.mp4 1:02:10 1:02:35 [--out name]
+python vod.py clip recording.mp4 1:02:10 1:02:35 [--who zachary|friends|everyone] [--out name]
+python vod.py montage cuts.json [--who ...] [--out name]
 
 "review" makes a folder "<file>.captions" with the report and captions. It
 continues after a stop and skips files that are finished. "clip" cuts the
 captions for one part out of a reviewed file, with times starting at 0.
+"montage" does that for several cuts and puts them in one file. cuts.json:
+[{"file": "recording.mp4", "start": "1:02:10", "end": "1:02:14", "at": 0}, ...]
+"at" is where the cut starts in the montage. Review the recordings first.
 """
 import argparse
 import hashlib
@@ -22,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 RATE = 16000
 PART = 600       # seconds per saved part
 SURE = 0.6       # words below this confidence need a check
-FORMAT = 2       # raise when saved parts change
+FORMAT = 3       # raise when saved parts change
 
 
 def stamp(t, comma=","):
@@ -113,7 +117,45 @@ def pick_track(path, tracks, length):
     return best, f"track {best + 1} of {len(tracks)}, {share:.0%} voice in a sample"
 
 
-# ---- lists he can edit
+def has_voice(path, track, length):
+    return any(voice_spans(listen(path, track, length * (k + 0.5) / 8, min(60, length / 8))) for k in range(8))
+
+
+def pick_voices(path, tracks, length, args):
+    """[[who, track, why]]: his microphone and Discord apart if they were recorded apart."""
+    if args.track:
+        return [["unknown", args.track - 1, f"track {args.track}, as asked"]]
+    find = lambda words: next((i for i, t in enumerate(tracks) if re.search(words, t["title"], re.I)), None)
+    mine, friends = find(r"\bmic(rophone)?\b"), find(r"\bdiscord\b")
+    if mine is None and friends is None and len(tracks) >= 5:
+        mine, friends = 3, 4  # his OBS setup: 4 is his microphone, 5 is Discord
+    if args.mine or args.friends:
+        mine, friends = (args.mine or 0) - 1, (args.friends or 0) - 1
+        mine, friends = mine if mine >= 0 else None, friends if friends >= 0 else None
+    if mine is not None and has_voice(path, mine, length):
+        out = [["Zachary", mine, f"track {mine + 1}, his microphone"]]
+        if friends is not None:
+            out.append(["friend", friends, f"track {friends + 1}, Discord"])
+        return out
+    track, why = pick_track(path, tracks, length)
+    return [["unknown", track, why]]
+
+
+# ---- lists and settings he can edit
+LOOK = {"width": 1440, "height": 2560, "left": 0.08, "right": 0.18, "font": "Arial", "size": 0.033,
+        "zachary": {"bottom": 0.80, "color": "FFFFFF"}, "friends": {"bottom": 0.72, "color": "FFD94A"}}
+
+
+def look():
+    path = HERE / "look.json"
+    return {**LOOK, **(json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {})}
+
+
+def wanted(words, who):
+    if who == "everyone":
+        return words
+    return [w for w in words if (w["who"] == "friend") == (who == "friends")]
+
 def read_list(name):
     path = HERE / name
     if not path.exists():
@@ -228,10 +270,17 @@ def quiet_cut(audio, last=30):
 
 
 # ---- captions
-def lines_of(words, longest=32, most=2.5, gap=0.6):
+def lines_of(words, **limits):
+    """Caption lines. Each speaker has his own, so people talking at once don't mix."""
+    out = [l for who in dict.fromkeys(w["who"] for w in words)
+           for l in one_voice([w for w in words if w["who"] == who], **limits)]
+    return sorted(out, key=lambda l: l[0]["start"])
+
+
+def one_voice(words, longest=32, most=2.5, gap=0.6):
     line, out = [], []
     for w in words:
-        if line and (w["start"] - line[-1]["end"] > gap or w["end"] - line[0]["start"] > most
+        if line and (w["start"] - line[-1]["end"] > gap or w.get("cut") != line[-1].get("cut") or w["end"] - line[0]["start"] > most
                      or len(" ".join(x["word"] for x in line + [w])) > longest
                      or line[-1]["word"][-1] in ".?!"):
             out.append(line)
@@ -248,13 +297,16 @@ def timed(lines):
     """Start and end per line: at least 0.3 s, never into the next line."""
     for i, line in enumerate(lines):
         a, b = line[0]["start"], max(line[-1]["end"], line[0]["start"] + 0.3)
-        if i + 1 < len(lines):
-            b = max(min(b, lines[i + 1][0]["start"]), a + 0.05)
+        after = next((l for l in lines[i + 1:] if l[0]["who"] == line[0]["who"]), None)
+        if after:
+            b = max(min(b, after[0]["start"]), a + 0.05)
         yield a, b, line
 
 
 def srt(lines, marks=False):
-    text = lambda l: " ".join(w["word"] + ("(?)" if marks and w["sure"] < SURE else "") for w in l)
+    def text(l):
+        t = " ".join(w["word"] + ("(?)" if marks and w["sure"] < SURE else "") for w in l)
+        return f"<i>{t}</i>" if l[0]["who"] == "friend" else t
     return "".join(f"{n}\n{stamp(a)} --> {stamp(b)}\n{text(l)}\n\n" for n, (a, b, l) in enumerate(timed(lines), 1))
 
 
@@ -263,12 +315,21 @@ def ass(lines):
         cs = max(0, round(s * 100))
         return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
     clean = lambda l: " ".join(w["word"] for w in l).replace("\\", "/").replace("{", "(").replace("}", ")")
-    return ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\n\n[V4+ Styles]\n"
-            "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, Bold, BorderStyle, Outline, Shadow, "
-            "Alignment, MarginL, MarginR, MarginV\n"
-            "Style: Default,Arial,72,&H00FFFFFF,&H00000000,-1,1,5,0,2,80,80,620\n\n[Events]\n"
-            "Format: Layer, Start, End, Style, Text\n"
-            + "".join(f"Dialogue: 0,{t(a)},{t(b)},Default,{clean(l)}\n" for a, b, l in timed(lines)))
+    k = look()
+    wide, high = k["width"], k["height"]
+
+    def style(name, d):
+        c = d["color"]
+        return (f"Style: {name},{k['font']},{round(k['size'] * high)},&H00{c[4:6]}{c[2:4]}{c[0:2]},&H00000000,-1,1,"
+                f"{round(high * 0.0025)},0,2,{round(k['left'] * wide)},{round(k['right'] * wide)},"
+                f"{round((1 - d['bottom']) * high)}\n")
+    return (f"[Script Info]\nScriptType: v4.00+\nPlayResX: {wide}\nPlayResY: {high}\nScaledBorderAndShadow: yes\n\n"
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, Bold, BorderStyle, Outline, "
+            "Shadow, Alignment, MarginL, MarginR, MarginV\n"
+            + style("Zachary", k["zachary"]) + style("Friends", k["friends"])
+            + "\n[Events]\nFormat: Layer, Start, End, Style, Text\n"
+            + "".join(f"Dialogue: 0,{t(a)},{t(b)},{'Friends' if l[0]['who'] == 'friend' else 'Zachary'},{clean(l)}\n"
+                      for a, b, l in timed(lines)))
 
 
 def write_captions(folder, name, words, about):
@@ -294,65 +355,90 @@ def review(path, args, get_model):
         return
     names, fixes = terms()
     st, folder = path.stat(), home(path)
-    key = hashlib.sha256(json.dumps([FORMAT, st.st_size, st.st_mtime_ns, args.model, args.track, args.language,
-                                     names]).encode()).hexdigest()[:16]
+    key = lambda *more: hashlib.sha256(json.dumps([FORMAT, st.st_size, st.st_mtime_ns, *more]).encode()).hexdigest()[:16]
     parts = folder / "parts"
     parts.mkdir(parents=True, exist_ok=True)
-    plan_file = parts / f"{key}.json"
+    plan_file = parts / f"plan-{key(args.track, args.mine, args.friends)}.json"
     if plan_file.exists():
         plan = json.loads(plan_file.read_text(encoding="utf-8"))
     else:
-        track, why = (args.track - 1, f"track {args.track}, as asked") if args.track else pick_track(path, tracks, length)
-        plan = {"track": track, "why": why}
+        plan = pick_voices(path, tracks, length, args)
         save(plan_file, json.dumps(plan))
-    words, start, n, fresh = [], 0.0, 0, 0
-    while start < length - 0.05:
-        part = parts / f"{key}-{n:04d}.json"
-        if part.exists():
-            done = json.loads(part.read_text(encoding="utf-8"))
-        else:
-            last = start + PART >= length
-            audio = listen(path, plan["track"], start, min(PART, length - start))
-            stop = length if last else start + quiet_cut(audio)
-            found = hear(get_model(), audio[:int((stop - start) * RATE)], names, args.language)
-            done = {"stop": stop, "words": [{**w, "start": round(w["start"] + start, 2),
-                                             "end": round(w["end"] + start, 2)} for w in found]}
-            save(part, json.dumps(done, ensure_ascii=False))
-            fresh += 1
-            print(f"{path.name}: {stamp(stop)[:8]} of {stamp(length)[:8]}", flush=True)
-        words += done["words"]
-        start, n = done["stop"], n + 1
+    words, fresh = [], 0
+    for who, track, why in plan:
+        start, n, own, mark = 0.0, 0, [], key(args.model, args.language, names, track)
+        while start < length - 0.05:
+            part = parts / f"{mark}-{n:04d}.json"
+            if part.exists():
+                done = json.loads(part.read_text(encoding="utf-8"))
+            else:
+                last = start + PART >= length
+                audio = listen(path, track, start, min(PART, length - start))
+                stop = length if last else start + quiet_cut(audio)
+                found = hear(get_model(), audio[:int((stop - start) * RATE)], names, args.language)
+                done = {"stop": stop, "words": [{**w, "start": round(w["start"] + start, 2),
+                                                 "end": round(w["end"] + start, 2)} for w in found]}
+                save(part, json.dumps(done, ensure_ascii=False))
+                fresh += 1
+                print(f"{path.name}, {why.split(',')[0]}: {stamp(stop)[:8]} of {stamp(length)[:8]}", flush=True)
+            own += done["words"]
+            start, n = done["stop"], n + 1
+        words += [{**w, "who": who} for w in correct(own, fixes)]
+    words.sort(key=lambda w: w["start"])
     mask = blocker()
-    words = [{**w, "word": mask(w["word"])} for w in correct(words, fixes)]
-    about = {"file": path.name, "length": round(length, 2), "track": plan["why"], "speakers": "not separated yet"}
+    words = [{**w, "word": mask(w["word"])} for w in words]
+    used = " and ".join(why for _, _, why in plan)
+    apart = plan[0][0] != "unknown"
+    about = {"file": path.name, "length": round(length, 2), "sound": used, "speakers_known": apart}
     good, check = write_captions(folder, "captions", words, about)
     hidden = sum("*" in w["word"] for w in words)
-    report = [f"Captions for {path.name} ({stamp(length)[:8]})", f"Sound used: {plan['why']}.",
+    report = [f"Captions for {path.name} ({stamp(length)[:8]})", f"Sound used: {used}.",
               f"{len(words)} words. {len(good)} caption lines are ready, {len(check)} need a check and are left out.",
               f"Blocked words hidden: {hidden}." if hidden else "No blocked words heard.",
-              "Everyone's speech is included: this version can't tell speakers apart yet.", "", "NEEDS A CHECK"]
+              ("Zachary: {} words. Friends: {} words.".format(*(sum(w["who"] == x for w in words) for x in ("Zachary", "friend")))
+               if apart else "Speakers can't be told apart: everyone is in one sound track."), "", "NEEDS A CHECK"]
     report += [f"{stamp(l[0]['start'])[:8]}  " + " ".join(w["word"] + ("(?)" if w["sure"] < SURE else "") for w in l)
                for l in check] or ["Nothing."]
     save(folder / "report.txt", "\n".join(report) + "\n", "utf-8-sig")
     print(f"{path.name}: {'finished' if fresh else 'already done'}. {len(good)} lines ready, {len(check)} to check.")
 
 
-def clip(path, args):
+def part_of(path, start, end, who):
+    """Words of a reviewed recording between two times, counted from start."""
     source = home(path) / "captions.words.json"
     if not source.exists():
         sys.exit(f"Review it first: python vod.py review \"{path.name}\"")
-    if args.end <= args.start:
+    if end <= start:
         sys.exit("The end has to be after the start.")
     d = json.loads(source.read_text(encoding="utf-8"))
-    if args.start >= d["length"]:
-        sys.exit("The clip starts after the end of the recording.")
-    words = [{**{k: w[k] for k in ("word", "sure")}, "start": round(max(w["start"], args.start) - args.start, 2),
-              "end": round(min(w["end"], args.end) - args.start, 2)}
-             for w in d["words"] if (w["start"] + w["end"]) / 2 >= args.start and (w["start"] + w["end"]) / 2 < args.end]
-    name = args.out or f"clip {stamp(args.start)[:8].replace(':', '-')} to {stamp(args.end)[:8].replace(':', '-')}"
-    good, check = write_captions(home(path), name, words,
-                                 {"file": d["file"], "from": args.start, "to": args.end, "speakers": d["speakers"]})
+    if start >= d["length"]:
+        sys.exit(f"{stamp(start)[:8]} is after the end of {path.name}.")
+    if who != "everyone" and not d.get("speakers_known"):
+        sys.exit(f"{path.name} has everyone in one sound track, so only \"everyone\" works.")
+    return [{**{k: w[k] for k in ("word", "sure", "who")}, "start": round(max(w["start"], start) - start, 2),
+             "end": round(min(w["end"], end) - start, 2)}
+            for w in wanted(d["words"], who) if start <= (w["start"] + w["end"]) / 2 < end]
+
+
+def told(name, good, check):
     print(f"{name}: {len(good)} lines ready" + (f", {len(check)} left out, see \"{name}.check.srt\"" if check else ""))
+
+
+def clip(path, args):
+    words = part_of(path, args.start, args.end, args.who)
+    name = args.out or f"clip {stamp(args.start)[:8].replace(':', '-')} to {stamp(args.end)[:8].replace(':', '-')}"
+    told(name, *write_captions(home(path), name, words, {"file": path.name, "from": args.start, "to": args.end}))
+
+
+def montage(path, args):
+    words, cuts = [], json.loads(path.read_text(encoding="utf-8-sig"))
+    for i, c in enumerate(cuts):
+        start, end = (seconds(str(c[k])) for k in ("start", "end"))
+        at = float(c["at"])
+        for w in part_of(path.parent / c["file"], start, end, args.who):
+            words.append({**w, "start": round(w["start"] + at, 2), "end": round(w["end"] + at, 2), "cut": i})
+    words.sort(key=lambda w: w["start"])
+    told(args.out or path.stem, *write_captions(path.parent, args.out or path.stem, words, {"cuts": cuts}))
 
 
 def main():
@@ -361,17 +447,23 @@ def main():
     r = sub.add_parser("review")
     r.add_argument("files", nargs="+", type=Path)
     r.add_argument("--track", type=int, help="use this sound track (1 is the first)")
-    r.add_argument("--model", default="small")
+    r.add_argument("--mine", type=int, help="the track with only his microphone")
+    r.add_argument("--friends", type=int, help="the track with only Discord")
+    r.add_argument("--model", default="turbo" if (HERE / "model-turbo" / "model.bin").exists() else "small")
     r.add_argument("--language", default="en")
     c = sub.add_parser("clip")
     c.add_argument("file", type=Path)
     c.add_argument("start", type=seconds)
     c.add_argument("end", type=seconds)
-    c.add_argument("--out", help="name of the caption files")
+    m = sub.add_parser("montage")
+    m.add_argument("file", type=Path)
+    for x in (c, m):
+        x.add_argument("--out", help="name of the caption files")
+        x.add_argument("--who", choices=("everyone", "zachary", "friends"), default="everyone")
     args = p.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"
-    if args.do == "clip":
-        return clip(args.file, args)
+    if args.do != "review":
+        return (clip if args.do == "clip" else montage)(args.file, args)
     model, bad = [], 0
 
     def get_model():
