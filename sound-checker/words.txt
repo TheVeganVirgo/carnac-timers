@@ -1,0 +1,14 @@
+# Names and game words, one per line. Add your own.
+# To fix something that is always heard wrong:  heard words => right words
+Knight Online
+Carnac
+Ronark Land
+CZ
+nova
+Delos
+TheVeganVirgo
+Fortnite
+Victory Royale
+night online => Knight Online
+knight online => Knight Online
+the vegan virgo => TheVeganVirgo

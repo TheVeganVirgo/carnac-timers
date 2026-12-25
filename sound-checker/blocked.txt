@@ -1,0 +1,8 @@
+# Words that must never show in a caption. They become ****.
+# Whole words only. Put * where anything may stand:  *porn*
+# Look-alike spellings such as p0rn count too.
+*porn*
+*milf*
+nazi*
+hitler
+aids

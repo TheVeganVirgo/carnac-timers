@@ -1,4 +1,6 @@
 env/
 model/
+model-*/
 __pycache__/
 *.sound.txt
+*.captions/
